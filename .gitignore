@@ -1,0 +1,13 @@
+/target
+**/*.rs.bk
+*.pid
+*.db
+*.db-*
+*.sqlite
+*.log
+.env
+# dashboard build artifacts
+/dashboard/node_modules
+/dashboard/dist
+# local runtime config — holds real secrets (jwt_secret, admin hash)
+/config.yaml

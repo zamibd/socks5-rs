@@ -1,0 +1,103 @@
+# Docker Compose default configuration (baked into the image at /etc/socks5/config.yaml).
+# Secrets and listen addresses are overridden via SOCKS5_* environment variables.
+
+server:
+  listen: "0.0.0.0:1080"
+  workers: 0
+  reuse_port: true
+  tcp_keepalive: true
+  tcp_keepalive_time: 60s
+  tcp_nodelay: true
+  handshake_timeout: 10s
+  connect_timeout: 10s
+  idle_timeout: 300s
+  max_connections: 1000000
+  buffer_size: 32768
+  buffer_pool_size: 1024
+
+auth:
+  allow_no_auth: false
+  enable_userpass: true
+  enable_gssapi: false
+  static_users: []
+
+dns:
+  local_resolution: true
+  servers: []
+  cache: true
+  cache_size: 10000
+  timeout: 5s
+  happy_eyeballs: true
+  happy_eyeballs_delay: 250ms
+
+acl:
+  allow_cidrs: []
+  deny_cidrs: []
+  deny_dst_cidrs:
+    - "127.0.0.0/8"
+    - "169.254.0.0/16"
+  deny_dst_ports: []
+  geoip_db: null
+  allow_countries: []
+  deny_countries: []
+
+rate_limit:
+  enabled: true
+  per_ip_per_second: 50
+  burst: 100
+
+brute_force:
+  enabled: true
+  max_failures: 5
+  window: 60s
+  ban_duration: 600s
+  ban_log: null
+
+tls:
+  enabled: false
+  cert: null
+  key: null
+  require_client_cert: false
+  client_ca: null
+
+logging:
+  level: "info"
+  format: json
+  directory: null
+  file_prefix: "socks5"
+
+api:
+  enabled: true
+  listen: "0.0.0.0:8080"
+  jwt_secret: "change-me-to-a-long-random-secret"
+  jwt_ttl: 3600s
+  api_keys: []
+  dashboard_dir: "/usr/share/socks5/dashboard"
+  admin_username: "admin"
+  admin_password_hash: null
+
+metrics:
+  enabled: true
+  listen: "0.0.0.0:9090"
+
+database:
+  enabled: true
+  driver: postgres
+  url: "postgres://socks5:socks5@postgres:5432/socks5"
+  max_connections: 20
+  min_connections: 2
+  acquire_timeout: 10s
+  auto_migrate: true
+
+udp:
+  enabled: true
+  max_packet_size: 65507
+  session_timeout: 60s
+  full_cone: true
+  # Behind NAT/Docker bridge: advertise the server's PUBLIC IP so VoIP/UDP
+  # clients send media to a reachable address. Override via SOCKS5_UDP_ADVERTISED_IP.
+  advertised_ip: null
+  # Fixed relay port range so the UDP ports can be published by Docker
+  # (-p 41000-41010:41000-41010/udp). Override via SOCKS5_UDP_RELAY_PORT_MIN/MAX.
+  relay_port_min: 0
+  relay_port_max: 0

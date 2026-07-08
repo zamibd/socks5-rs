@@ -1,0 +1,171 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Cancel superseded runs on the same ref to save CI minutes.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # Fail the build on any compiler/clippy warning.
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  # --------------------------------------------------------------------------
+  # Formatting: rustfmt must be clean.
+  # --------------------------------------------------------------------------
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust (nightly rustfmt for stable formatting rules)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  # --------------------------------------------------------------------------
+  # Linting: clippy with all features and all targets, warnings denied.
+  # --------------------------------------------------------------------------
+  clippy:
+    name: clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets --all-features --locked
+
+  # --------------------------------------------------------------------------
+  # Tests across operating systems and Rust channels. This is a POSIX/Unix
+  # server (relies on signals, /proc, SO_REUSEPORT, systemd), so the supported
+  # targets are Linux and macOS.
+  #   * Linux / macOS on stable
+  #   * Linux additionally on beta and the pinned MSRV (1.96)
+  # --------------------------------------------------------------------------
+  test:
+    name: test ${{ matrix.os }} / ${{ matrix.rust }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        rust: [stable]
+        include:
+          - os: ubuntu-latest
+            rust: beta
+          - os: ubuntu-latest
+            rust: "1.96.1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.rust }}
+      - name: Build
+        run: cargo build --all-targets --all-features --locked
+      - name: Test
+        run: cargo test --all-features --locked
+
+  # --------------------------------------------------------------------------
+  # Platform: build and test on the latest Debian stable inside a container.
+  # Validates glibc/toolchain compatibility beyond the Ubuntu runner image.
+  # --------------------------------------------------------------------------
+  platform-debian:
+    name: platform debian (latest)
+    runs-on: ubuntu-latest
+    container:
+      image: debian:latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git pkg-config libssl-dev build-essential
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: debian-latest
+
+      - name: Build
+        run: cargo build --all-targets --all-features --locked
+
+      - name: Test
+        run: cargo test --all-features --locked
+
+  # --------------------------------------------------------------------------
+  # Feature-matrix build: ensure the crate compiles with each backend feature
+  # in isolation and with default features off.
+  # --------------------------------------------------------------------------
+  features:
+    name: features (${{ matrix.features }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        features:
+          - "--no-default-features"
+          - "--no-default-features --features sqlite"
+          - "--no-default-features --features postgres"
+          - "--no-default-features --features mysql"
+          - "--no-default-features --features tls"
+          - "--no-default-features --features api,sqlite"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build ${{ matrix.features }} --locked
+
+  # --------------------------------------------------------------------------
+  # Documentation must build without warnings (broken intra-doc links, etc.).
+  # --------------------------------------------------------------------------
+  docs:
+    name: doc build
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --no-deps --all-features --locked
+
+  # --------------------------------------------------------------------------
+  # Vue admin dashboard: type-check and production build.
+  # --------------------------------------------------------------------------
+  dashboard:
+    name: dashboard build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Install dependencies
+        run: npm ci
+      - name: Type-check and build
+        run: npm run build

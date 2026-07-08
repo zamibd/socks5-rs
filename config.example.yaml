@@ -1,0 +1,109 @@
+# socks5-rs example configuration (YAML).
+#
+# All fields are optional; omitted values fall back to secure defaults.
+# TOML and JSON equivalents are also supported (choose by file extension).
+# Environment variables (SOCKS5_*) override selected fields at load time.
+
+server:
+  listen: "0.0.0.0:1080"
+  workers: 0                    # 0 = one accept loop per logical CPU
+  reuse_port: true              # SO_REUSEPORT kernel load balancing (Linux)
+  tcp_keepalive: true
+  tcp_keepalive_time: 60s
+  tcp_nodelay: true
+  handshake_timeout: 10s
+  connect_timeout: 10s
+  idle_timeout: 300s
+  max_connections: 1000000
+  buffer_size: 32768            # relay copy buffer (bytes)
+  buffer_pool_size: 1024
+
+auth:
+  allow_no_auth: false          # secure by default
+  enable_userpass: true
+  enable_gssapi: false
+  # Inline users (in addition to database users). Passwords are Argon2 hashes.
+  static_users: []
+  #  - username: alice
+  #    password_hash: "$argon2id$v=19$m=19456,t=2,p=1$...."
+
+dns:
+  local_resolution: true
+  servers: []                   # empty = system resolver; e.g. ["1.1.1.1:53"]
+  cache: true
+  cache_size: 10000
+  timeout: 5s
+  happy_eyeballs: true
+  happy_eyeballs_delay: 250ms
+
+acl:
+  allow_cidrs: []               # empty = allow all sources
+  deny_cidrs: []
+  deny_dst_cidrs:
+    - "127.0.0.0/8"             # block proxying to loopback by default
+    - "169.254.0.0/16"         # link-local / cloud metadata
+  deny_dst_ports: []
+  geoip_db: null                # path to GeoLite2-Country.mmdb
+  allow_countries: []
+  deny_countries: []
+
+rate_limit:
+  enabled: true
+  per_ip_per_second: 50
+  burst: 100
+
+brute_force:
+  enabled: true
+  max_failures: 5
+  window: 60s
+  ban_duration: 600s
+  ban_log: null                 # e.g. "/var/log/socks5/bans.log" for fail2ban
+
+tls:
+  enabled: false
+  cert: null                    # path to PEM cert chain
+  key: null                     # path to PEM private key
+  require_client_cert: false    # mTLS
+  client_ca: null
+
+logging:
+  level: "info"
+  format: json                  # json | pretty | compact
+  directory: null               # e.g. "/var/log/socks5" for rolling files
+  file_prefix: "socks5"
+
+api:
+  enabled: true
+  listen: "127.0.0.1:8080"
+  jwt_secret: "change-me-to-a-long-random-secret"
+  jwt_ttl: 3600s
+  api_keys: []
+  dashboard_dir: null           # e.g. "dashboard/dist" to serve the SPA
+  admin_username: "admin"
+  admin_password_hash: null     # Argon2 hash; override via SOCKS5_ADMIN_PASSWORD_HASH
+
+metrics:
+  enabled: true
+  listen: "127.0.0.1:9090"
+
+database:
+  enabled: true
+  driver: sqlite
+  url: "sqlite://socks5.db?mode=rwc"
+  max_connections: 20
+  min_connections: 2
+  acquire_timeout: 10s
+  auto_migrate: true
+
+udp:
+  enabled: true
+  max_packet_size: 65507
+  session_timeout: 60s
+  full_cone: true
+  # Public IP advertised to clients in the UDP ASSOCIATE reply. REQUIRED behind
+  # NAT/Docker so VoIP/UDP media reaches a routable address (null = bind IP).
+  advertised_ip: null
+  # Fixed relay port range so UDP ports can be published in Docker
+  # (-p 41000-41010:41000-41010/udp). 0 = ephemeral (host networking only).
+  relay_port_min: 0
+  relay_port_max: 0

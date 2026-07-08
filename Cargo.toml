@@ -1,0 +1,142 @@
+[package]
+name = "socks5-rs"
+version = "1.0.6"
+edition = "2024"
+rust-version = "1.96"
+authors = ["socks5-rs contributors"]
+description = "Enterprise-grade, high-performance SOCKS5 server written in Rust"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/zamibd/socks5-rs"
+keywords = ["socks5", "proxy", "network", "async", "tokio"]
+categories = ["network-programming"]
+
+[lib]
+name = "socks5"
+path = "src/lib.rs"
+
+[[bin]]
+name = "socks5-rs"
+path = "src/main.rs"
+
+[features]
+default = ["sqlite", "postgres", "mysql", "tls", "api"]
+# Mobile/Android release builds: SOCKS5 + API + TLS + SQLite only (Postgres/MySQL
+# server backends are not practical on-device).
+mobile = ["api", "tls", "sqlite"]
+sqlite = ["sqlx/sqlite"]
+postgres = ["sqlx/postgres"]
+mysql = ["sqlx/mysql"]
+tls = ["dep:tokio-rustls", "dep:rustls", "dep:rustls-pemfile"]
+api = ["dep:axum", "dep:tower", "dep:tower-http", "dep:jsonwebtoken"]
+# Linux zero-copy relay via splice(2).
+splice = []
+# Alternate proxy transports (HTTP CONNECT; optional WebSocket/QUIC sub-features).
+transport = ["dep:httparse"]
+transport-ws = ["transport", "dep:tokio-tungstenite"]
+transport-quic = ["transport", "dep:quinn", "dep:rustls", "dep:rustls-pemfile"]
+# Experimental Linux backends (stubs log and fall back to Tokio unless extended).
+io-uring = []
+transport-tproxy = []
+
+[dependencies]
+# Async runtime
+tokio = { version = "1.40", features = ["full", "tracing"] }
+tokio-util = { version = "0.7", features = ["codec", "net"] }
+futures = "0.3"
+async-trait = "0.1"
+
+# Networking / socket options
+socket2 = { version = "0.6", features = ["all"] }
+bytes = "1.7"
+
+# Serialization / configuration
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+toml = "1"
+humantime-serde = "1.1"
+
+# CLI
+clap = { version = "4.5", features = ["derive", "env"] }
+
+# Unix signals / pidfile management
+libc = "0.2"
+
+# Error handling
+thiserror = "2"
+anyhow = "1"
+
+# Logging / telemetry
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt", "time"] }
+tracing-appender = "0.2"
+
+# DNS
+hickory-resolver = { version = "0.26", features = ["tls-ring", "system-config"] }
+
+# IDs, time, hashing
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+argon2 = "0.5"
+password-hash = { version = "0.5", features = ["getrandom"] }
+rand = "0.10"
+sha2 = "0.11"
+hex = "0.4"
+base64 = "0.22"
+
+# Network address / CIDR + GeoIP
+ipnet = { version = "2.9", features = ["serde"] }
+maxminddb = "0.29"
+
+# Concurrency utilities
+dashmap = "6"
+parking_lot = "0.12"
+arc-swap = "1.7"
+governor = "0.10"
+
+# Config watching (hot reload)
+notify = "8"
+
+# Database (optional backends selected via features)
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "any", "uuid", "chrono", "migrate", "macros"] }
+
+# TLS (optional). Use the `ring` crypto provider (not aws-lc-rs) so the binary
+# cross-compiles cleanly to Windows, Android, and arm64 for release builds.
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "logging", "tls12"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-pemfile = { version = "2", optional = true }
+
+# REST API (optional)
+axum = { version = "0.8", optional = true, features = ["macros"] }
+tower = { version = "0.5", optional = true }
+tower-http = { version = "0.7", optional = true, features = ["cors", "trace", "fs"] }
+jsonwebtoken = { version = "10", optional = true, features = ["rust_crypto"] }
+
+# Metrics
+prometheus = "0.14"
+
+# Optional transports
+httparse = { version = "1.9", optional = true }
+tokio-tungstenite = { version = "0.26", optional = true, default-features = false, features = ["connect"] }
+quinn = { version = "0.11", optional = true, default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+
+[dev-dependencies]
+tokio-test = "0.4"
+criterion = { version = "0.8", features = ["async_tokio"] }
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.bench]
+opt-level = 3
+lto = "thin"
+
+[[bench]]
+name = "protocol_bench"
+harness = false

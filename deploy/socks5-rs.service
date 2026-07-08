@@ -1,0 +1,52 @@
+[Unit]
+Description=socks5-rs enterprise SOCKS5 proxy server
+Documentation=https://github.com/zamibd/socks5-rs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=socks5
+Group=socks5
+# The binary and config locations (adjust to your install layout).
+ExecStart=/usr/local/bin/socks5-rs --config /etc/socks5/config.yaml start --pid-file /run/socks5/socks5.pid
+# `reload` maps to SIGHUP, which the server handles by hot-reloading config.
+ExecReload=/bin/kill -HUP $MAINPID
+KillSignal=SIGTERM
+# Give in-flight sessions time to drain during shutdown.
+TimeoutStopSec=40
+Restart=on-failure
+RestartSec=2s
+
+# Secrets should come from an EnvironmentFile, not the unit.
+EnvironmentFile=-/etc/socks5/socks5.env
+Environment=RUST_LOG=info
+
+# Runtime state directory (/run/socks5) is created and owned automatically.
+RuntimeDirectory=socks5
+StateDirectory=socks5
+LogsDirectory=socks5
+
+# --- Hardening ---
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ReadWritePaths=/var/lib/socks5 /run/socks5 /var/log/socks5
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+# High connection counts require a large file-descriptor limit.
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,125 @@
+name: Docker
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: docker-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  security-events: write
+
+env:
+  IMAGE: socks5-rs:ci
+  # Required by docker-compose.yml interpolation (including `docker compose down`).
+  SOCKS5_JWT_SECRET: "ci-docker-jwt-secret-replace-in-production-32b-min"
+
+jobs:
+  # --------------------------------------------------------------------------
+  # Build the image, scan it, and run an end-to-end smoke test via Compose.
+  # --------------------------------------------------------------------------
+  build-scan-test:
+    name: build, scan, smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ${{ env.IMAGE }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # ---- Vulnerability scan of the built image --------------------------
+      - name: Trivy image scan (SARIF)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.IMAGE }}
+          format: sarif
+          output: trivy-image.sarif
+          severity: HIGH,CRITICAL
+
+      - name: Upload SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+
+      - name: Fail on fixable HIGH/CRITICAL image vulns
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.IMAGE }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      # ---- End-to-end smoke test through docker compose -------------------
+      - name: Start the stack
+        run: |
+          # Compose references socks5-rs:latest; tag the image we just built.
+          docker tag "$IMAGE" socks5-rs:latest
+          docker compose up -d --no-build
+
+      - name: Wait for the proxy to become healthy
+        run: |
+          for _ in $(seq 1 30); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' socks5-rs 2>/dev/null || echo starting)
+            echo "socks5-rs health: $status"
+            [ "$status" = "healthy" ] && exit 0
+            sleep 3
+          done
+          echo "::error::socks5-rs did not become healthy"
+          docker compose logs socks5
+          exit 1
+
+      - name: Functional checks
+        run: |
+          set -euo pipefail
+          echo "== liveness =="
+          curl -fsS http://127.0.0.1:9090/livez
+
+          echo "== dashboard SPA =="
+          curl -fsS http://127.0.0.1:8080/ | grep -q 'id="app"'
+
+          echo "== create user =="
+          docker exec socks5-rs /usr/local/bin/socks5-rs \
+            --config /etc/socks5/config.yaml users add ciuser cipass123
+
+          echo "== SOCKS5 CONNECT (expect HTTP 200) =="
+          code=$(curl -fsS --max-time 15 \
+            --socks5-hostname ciuser:cipass123@127.0.0.1:1080 \
+            -o /dev/null -w '%{http_code}' http://example.com/)
+          echo "HTTP $code"
+          [ "$code" = "200" ]
+
+          echo "== wrong password is rejected =="
+          if curl -fsS --max-time 5 \
+            --socks5-hostname ciuser:wrong@127.0.0.1:1080 \
+            http://example.com/ >/dev/null 2>&1; then
+            echo "::error::bad credentials were accepted"
+            exit 1
+          fi
+          echo "rejected as expected"
+
+      - name: Dump logs on failure
+        if: failure()
+        run: docker compose logs
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v

@@ -1,0 +1,186 @@
+name: Release
+
+# Builds release binaries and attaches them to the GitHub Release. Fires on:
+#   * publishing a Release from the Releases page (any tag name — this is the
+#     normal path), and
+#   * a manual run against an existing tag (recovery / re-upload of assets).
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to build and attach to (e.g. v1.2.3 or 1.2.3)."
+        required: true
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || github.event.inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  BIN_NAME: socks5-rs
+
+jobs:
+  # Build the Vue admin SPA once; every platform archive bundles the same static
+  # output so native installs get the dashboard (parity with the Docker image).
+  dashboard:
+    name: dashboard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.release.tag_name || github.event.inputs.tag || github.ref }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - name: Build dashboard
+        working-directory: dashboard
+        run: |
+          npm ci
+          npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-dist
+          path: dashboard/dist
+          if-no-files-found: error
+
+  build:
+    name: ${{ matrix.target }}
+    needs: dashboard
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux amd64 (native).
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            cross: false
+          # Linux arm64 (cross-compiled).
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            cross: true
+          # macOS (Intel + Apple Silicon).
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            cross: false
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            cross: false
+          # Windows x64.
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            cross: false
+            nasm: true
+          # Android (arm64 + armv7). Requires cross `main` (see Cross.toml).
+          - target: aarch64-linux-android
+            os: ubuntu-latest
+            cross: true
+            cargo_flags: "--no-default-features --features mobile"
+          - target: armv7-linux-androideabi
+            os: ubuntu-latest
+            cross: true
+            cargo_flags: "--no-default-features --features mobile"
+    steps:
+      # Check out the tag being released. For release/tag events github.ref is
+      # already the tag; for manual runs use the provided tag input.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.release.tag_name || github.event.inputs.tag || github.ref }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # ring needs NASM to assemble its x86_64 routines on Windows/MSVC.
+      - name: Install NASM (Windows)
+        if: matrix.nasm
+        uses: ilammy/setup-nasm@v1
+
+      - name: Install cross (main branch — fixes Android libunwind link)
+        if: matrix.cross
+        run: cargo install cross --git https://github.com/cross-rs/cross --locked
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build (cargo)
+        if: ${{ !matrix.cross }}
+        run: cargo build --release --locked --target ${{ matrix.target }} ${{ matrix.cargo_flags || '' }}
+
+      - name: Build (cross)
+        if: matrix.cross
+        run: cross build --release --locked --target ${{ matrix.target }} ${{ matrix.cargo_flags || '' }}
+
+      - name: Download dashboard
+        uses: actions/download-artifact@v4
+        with:
+          name: dashboard-dist
+          path: dashboard/dist
+
+      - name: Package
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}"
+          target="${{ matrix.target }}"
+          bin="$BIN_NAME"
+          [ "$RUNNER_OS" = "Windows" ] && bin="$BIN_NAME.exe"
+
+          staging="$BIN_NAME-$version-$target"
+          mkdir "$staging"
+          cp "target/$target/release/$bin" "$staging/"
+          cp config.example.yaml README.md "$staging/" 2>/dev/null || true
+          cp install.sh "$staging/" 2>/dev/null || true
+          chmod +x "$staging/install.sh" 2>/dev/null || true
+          [ -d docs ] && cp -r docs "$staging/docs" || true
+          # Bundle the prebuilt admin dashboard so install.sh can host it.
+          [ -d dashboard/dist ] && cp -r dashboard/dist "$staging/dashboard" || true
+          for lic in LICENSE LICENSE-MIT LICENSE-APACHE; do
+            [ -f "$lic" ] && cp "$lic" "$staging/" || true
+          done
+
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            asset="$staging.zip"
+            7z a "$asset" "$staging" >/dev/null
+          else
+            asset="$staging.tar.gz"
+            tar czf "$asset" "$staging"
+          fi
+
+          # Checksum (sha256sum on Linux, shasum on macOS).
+          if command -v sha256sum >/dev/null; then
+            sha256sum "$asset" > "$asset.sha256"
+          else
+            shasum -a 256 "$asset" > "$asset.sha256"
+          fi
+
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            ${{ steps.package.outputs.asset }}
+            ${{ steps.package.outputs.asset }}.sha256
+          if-no-files-found: error
+
+      - name: Attach to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          # Explicit tag so it works for release, tag-push, and manual runs.
+          tag_name: ${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}
+          files: |
+            ${{ steps.package.outputs.asset }}
+            ${{ steps.package.outputs.asset }}.sha256
+          fail_on_unmatched_files: true

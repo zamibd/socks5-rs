@@ -1,0 +1,62 @@
+# cargo-deny configuration. See https://embarkstudios.github.io/cargo-deny/
+# Consumed by the "cargo deny" job in .github/workflows/security.yml.
+
+[graph]
+# Only evaluate the targets we actually ship binaries for.
+targets = [
+    { triple = "x86_64-unknown-linux-gnu" },
+    { triple = "aarch64-unknown-linux-gnu" },
+    { triple = "x86_64-apple-darwin" },
+    { triple = "aarch64-apple-darwin" },
+    { triple = "x86_64-pc-windows-msvc" },
+]
+all-features = true
+
+[advisories]
+# Pull the latest advisory DB and fail on any known vulnerability.
+version = 2
+yanked = "deny"
+ignore = [
+    # rustls-pemfile is unmaintained (not a vulnerability). It is pulled in via
+    # the optional TLS stack for PEM parsing; tracked for migration to
+    # rustls-pki-types. No known security impact.
+    "RUSTSEC-2025-0134",
+    # Transitive via jsonwebtoken's rust_crypto feature (RS256/ECDSA support).
+    # socks5-rs issues HS256 JWTs only; the rsa crate is not used on our code path.
+    "RUSTSEC-2023-0071",
+]
+
+[licenses]
+version = 2
+# Permissive licenses acceptable for an MIT/Apache-2.0 project.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "MPL-2.0",
+    "CC0-1.0",
+    "OpenSSL",
+    # Mozilla's webpki-roots ships the CA bundle data under CDLA-Permissive-2.0.
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+# Warn (don't fail) on duplicate versions of the same crate; the transitive
+# graph of a large async project routinely carries a few.
+multiple-versions = "warn"
+wildcards = "deny"
+allow = []
+deny = []
+
+[sources]
+# Only crates.io and the official git registries are trusted.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

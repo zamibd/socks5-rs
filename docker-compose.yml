@@ -1,0 +1,108 @@
+# All configurable values come from a local `.env` file (see .env.example).
+# Docker Compose loads `.env` automatically for ${VAR} substitution.
+services:
+  socks5:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: socks5-rs:latest
+    container_name: socks5-rs
+    restart: unless-stopped
+    ports:
+      # SOCKS5 proxy — the only publicly reachable service.
+      - "${SOCKS5_PORT:-1080}:1080"
+      # UDP relay range for UDP ASSOCIATE (VoIP/WhatsApp media). Must match
+      # udp.relay_port_min/max. Required for UDP to work in bridge networking.
+      - "${SOCKS5_UDP_RELAY_PORT_MIN:-41000}-${SOCKS5_UDP_RELAY_PORT_MAX:-41010}:${SOCKS5_UDP_RELAY_PORT_MIN:-41000}-${SOCKS5_UDP_RELAY_PORT_MAX:-41010}/udp"
+    # Pass secrets and tunables through from the .env file (optional so a fresh
+    # checkout without one still starts with the defaults below).
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Bind on all interfaces inside the container (Docker network only; not
+      # published to the host — nginx reverse-proxies these on 127.0.0.1).
+      SOCKS5_SERVER_LISTEN: "0.0.0.0:1080"
+      SOCKS5_API_LISTEN: "0.0.0.0:8080"
+      SOCKS5_METRICS_LISTEN: "0.0.0.0:9090"
+      # Point at the Postgres service; credentials come from the .env file.
+      SOCKS5_DATABASE_URL: "postgres://${POSTGRES_USER:-socks5}:${POSTGRES_PASSWORD:-socks5}@postgres:5432/${POSTGRES_DB:-socks5}"
+      # Required: a strong random JWT secret. The server refuses to start with a
+      # placeholder. Generate one with `openssl rand -hex 32` and set it in .env.
+      SOCKS5_JWT_SECRET: "${SOCKS5_JWT_SECRET:?set SOCKS5_JWT_SECRET in .env — generate with: openssl rand -hex 32}"
+      SOCKS5_ADMIN_PASSWORD_HASH: "${SOCKS5_ADMIN_PASSWORD_HASH:-}"
+      # UDP ASSOCIATE behind NAT (VoIP/WhatsApp). Set SOCKS5_UDP_ADVERTISED_IP in
+      # .env to this server's PUBLIC IP; the relay port range below is published above.
+      SOCKS5_UDP_ADVERTISED_IP: "${SOCKS5_UDP_ADVERTISED_IP:-}"
+      SOCKS5_UDP_RELAY_PORT_MIN: "${SOCKS5_UDP_RELAY_PORT_MIN:-41000}"
+      SOCKS5_UDP_RELAY_PORT_MAX: "${SOCKS5_UDP_RELAY_PORT_MAX:-41010}"
+    volumes:
+      - socks5-data:/var/lib/socks5
+      # Mount a custom config to override the baked-in defaults:
+      # - ./config.example.yaml:/etc/socks5/config.yaml:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    healthcheck:
+      # The distroless image has no curl; use the binary's built-in probe.
+      test: ["CMD", "/usr/local/bin/socks5-rs", "--config", "/etc/socks5/config.yaml", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # Reverse proxy: API, dashboard, and metrics are reachable on the host only
+  # via 127.0.0.1 (localhost). SOCKS5 clients connect directly to socks5:1080.
+  nginx:
+    image: nginx:alpine
+    container_name: socks5-nginx
+    restart: unless-stopped
+    ports:
+      - "${API_PORT:-8080}:8080"
+      - "${METRICS_PORT:-9090}:9090"
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      socks5:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/livez"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: socks5-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-socks5}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-socks5}"
+      POSTGRES_DB: "${POSTGRES_DB:-socks5}"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-socks5}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Optional: Prometheus for scraping metrics (localhost only on the host).
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: socks5-prometheus
+    restart: unless-stopped
+    profiles: ["monitoring"]
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9091}:9090"
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+volumes:
+  socks5-data:
+  postgres-data:

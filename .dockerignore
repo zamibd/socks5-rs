@@ -1,0 +1,12 @@
+# Keep the build context small and reproducible.
+/target
+**/target
+dashboard/node_modules
+dashboard/dist
+.git
+*.db
+*.db-*
+*.sqlite
+*.pid
+*.log
+.env

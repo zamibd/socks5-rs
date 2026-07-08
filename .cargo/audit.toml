@@ -1,0 +1,7 @@
+# cargo-audit configuration. See https://github.com/rustsec/rustsec/tree/main/cargo-audit
+
+[advisories]
+ignore = [
+    # Transitive via jsonwebtoken rust_crypto (RS256/ECDSA). socks5-rs uses HS256 only.
+    "RUSTSEC-2023-0071",
+]

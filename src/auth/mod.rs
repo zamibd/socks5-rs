@@ -1,0 +1,124 @@
+//! Authentication orchestration: method negotiation followed by the appropriate
+//! sub-negotiation, producing an authenticated [`Principal`].
+
+pub mod gssapi;
+pub mod userpass;
+
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use tokio::io::{AsyncRead, AsyncWrite};
+
+use crate::config::AuthConfig;
+use crate::error::{Error, Result, SocksError};
+use crate::protocol::consts::*;
+use crate::protocol::{MethodRequest, write_method_reply};
+use crate::security::BruteForceGuard;
+use crate::users::{ConcurrencyGuard, Principal, UserManager};
+
+/// Outcome of a successful authentication.
+pub struct Authenticated {
+    /// The authenticated principal.
+    pub principal: Principal,
+    /// Concurrency guard held for the session's lifetime.
+    pub guard: ConcurrencyGuard,
+}
+
+/// The authenticator combines the negotiation policy with the user store and
+/// brute-force guard.
+pub struct Authenticator {
+    users: Arc<UserManager>,
+    brute_force: Arc<BruteForceGuard>,
+    allow_no_auth: bool,
+    enable_userpass: bool,
+    enable_gssapi: bool,
+}
+
+impl Authenticator {
+    /// Build an authenticator from config and shared services.
+    pub fn new(
+        cfg: &AuthConfig,
+        users: Arc<UserManager>,
+        brute_force: Arc<BruteForceGuard>,
+    ) -> Authenticator {
+        Authenticator {
+            users,
+            brute_force,
+            allow_no_auth: cfg.allow_no_auth,
+            enable_userpass: cfg.enable_userpass,
+            enable_gssapi: cfg.enable_gssapi,
+        }
+    }
+
+    /// Select the method to use given the client's offered methods, honoring a
+    /// security-first preference order: userpass > gssapi > none.
+    fn select_method(&self, req: &MethodRequest) -> u8 {
+        if self.enable_userpass && req.offers(AUTH_METHOD_USERPASS) {
+            AUTH_METHOD_USERPASS
+        } else if self.enable_gssapi && req.offers(AUTH_METHOD_GSSAPI) {
+            AUTH_METHOD_GSSAPI
+        } else if self.allow_no_auth && req.offers(AUTH_METHOD_NONE) {
+            AUTH_METHOD_NONE
+        } else {
+            AUTH_METHOD_NO_ACCEPTABLE
+        }
+    }
+
+    /// Perform the full negotiation over the stream. `source` is the client IP,
+    /// used for brute-force accounting.
+    pub async fn negotiate<S>(&self, stream: &mut S, source: IpAddr) -> Result<Authenticated>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let req = MethodRequest::read_from(stream).await?;
+        let method = self.select_method(&req);
+        write_method_reply(stream, method).await?;
+
+        match method {
+            AUTH_METHOD_NONE => Ok(Authenticated {
+                principal: Principal::anonymous(),
+                guard: self.anonymous_guard(),
+            }),
+            AUTH_METHOD_USERPASS => self.do_userpass(stream, source).await,
+            AUTH_METHOD_GSSAPI => {
+                // Framing is honored; we abort cleanly as no mechanism is wired.
+                let _ = gssapi::read_token(stream).await;
+                gssapi::write_abort(stream).await?;
+                Err(Error::Auth("gssapi mechanism not configured".into()))
+            }
+            _ => Err(SocksError::NoAcceptableAuth.into()),
+        }
+    }
+
+    async fn do_userpass<S>(&self, stream: &mut S, source: IpAddr) -> Result<Authenticated>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let creds = userpass::read_credentials(stream).await?;
+        match self
+            .users
+            .authenticate(&creds.username, &creds.password)
+            .await
+        {
+            Ok((principal, guard)) => {
+                userpass::write_status(stream, true).await?;
+                self.brute_force.record_success(source);
+                Ok(Authenticated { principal, guard })
+            }
+            Err(e) => {
+                userpass::write_status(stream, false).await?;
+                let banned = self.brute_force.record_failure(source);
+                if banned {
+                    tracing::warn!(%source, "brute-force threshold reached; IP banned");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// A concurrency guard for anonymous sessions (nil UUID, no limit).
+    fn anonymous_guard(&self) -> ConcurrencyGuard {
+        // Acquire an unlimited slot on the nil user; released on drop.
+        self.users.anonymous_guard()
+    }
+}
