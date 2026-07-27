@@ -321,7 +321,8 @@ Evidence-based audit of the repository. Each feature was checked against Rust so
 2. Enforce `speed_limit` and `connection_limit` during relay.  
 3. Mid-session bandwidth quota enforcement and cut-off.  
 4. Per-user rate limiting (not only per-IP).  
-5. Full hot reload for `SecurityContext`, TLS, and API secrets.  
+5. Hot reload for TLS material and API secrets (ACL, rate limit, brute-force
+   settings, auth policy, and inline users already reload).  
 6. Versioned sqlx migration files instead of inline DDL.  
 7. Complete GSSAPI or mark experimental and remove from defaults.  
 8. UDP fragment reassembly or explicit RFC compliance documentation.  

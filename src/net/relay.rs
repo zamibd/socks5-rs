@@ -45,22 +45,34 @@ impl Progress {
     }
 }
 
-/// Relay data between two duplex streams until either closes or the idle timeout
-/// elapses. Returns per-direction byte counts.
+/// Relay data between two duplex streams until the tunnel ends or the idle
+/// timeout elapses. Returns per-direction byte counts.
 ///
 /// `a` is treated as the client side (its reads count as upload), `b` as the
 /// upstream side.
+///
+/// `propagate_close` selects the end-of-stream semantics:
+///
+/// * `true` — each direction runs to EOF and forwards the FIN, so a peer that
+///   half-closes still receives the other side's remaining data, and a client
+///   reading an EOF-delimited response (`Connection: close`) is released as soon
+///   as the origin closes. This is what a CONNECT tunnel is supposed to do, but
+///   it consumes the client connection.
+/// * `false` — the relay ends as soon as either direction does and the client's
+///   write half is left open, which is what `server.connection_reuse` needs to
+///   accept a further request on the same connection.
 pub async fn relay_bidirectional<A, B>(
     a: A,
     b: B,
     pool: BufferPool,
     idle_timeout: Duration,
+    propagate_close: bool,
 ) -> Result<RelayStats>
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    relay_bidirectional_opts(a, b, pool, idle_timeout, false).await
+    relay_bidirectional_opts(a, b, pool, idle_timeout, propagate_close, false).await
 }
 
 /// Like [`relay_bidirectional`] but may use Linux `splice(2)` when `zero_copy`
@@ -70,13 +82,14 @@ pub async fn relay_bidirectional_opts<A, B>(
     b: B,
     pool: BufferPool,
     idle_timeout: Duration,
+    propagate_close: bool,
     _zero_copy: bool,
 ) -> Result<RelayStats>
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    relay_userspace(a, b, pool, idle_timeout).await
+    relay_userspace(a, b, pool, idle_timeout, propagate_close).await
 }
 
 async fn relay_userspace<A, B>(
@@ -84,6 +97,7 @@ async fn relay_userspace<A, B>(
     b: B,
     pool: BufferPool,
     idle_timeout: Duration,
+    propagate_close: bool,
 ) -> Result<RelayStats>
 where
     A: AsyncRead + AsyncWrite + Unpin,
@@ -115,6 +129,9 @@ where
         let downloaded = downloaded.clone();
         async move {
             let n = copy_direction(&mut br, &mut aw, &pool, &progress).await;
+            if propagate_close {
+                let _ = aw.shutdown().await;
+            }
             if let Ok(n) = n {
                 downloaded.fetch_add(n, Ordering::Relaxed);
             }
@@ -123,12 +140,26 @@ where
 
     let idle = idle_watcher(progress.clone(), idle_timeout);
 
-    tokio::select! {
-        biased;
-        _ = up => {}
-        _ = down => {}
-        _ = idle => {
-            tracing::debug!("relay idle timeout reached");
+    if propagate_close {
+        // Both directions run to completion; the idle watcher bounds the case
+        // where neither peer ever closes.
+        tokio::select! {
+            biased;
+            _ = async { tokio::join!(up, down) } => {}
+            _ = idle => {
+                tracing::debug!("relay idle timeout reached");
+            }
+        }
+    } else {
+        // Leaving the client's write half open means the surviving direction can
+        // never finish, so the first one to end has to tear the whole relay down.
+        tokio::select! {
+            biased;
+            _ = up => {}
+            _ = down => {}
+            _ = idle => {
+                tracing::debug!("relay idle timeout reached");
+            }
         }
     }
 

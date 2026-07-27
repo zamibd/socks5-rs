@@ -1,23 +1,33 @@
 //! HTTP `CONNECT` tunnel (RFC 7231). After a `200 Connection Established` response
 //! the connection is a raw TCP relay to the requested authority.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use httparse::Request;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::auth::Authenticated;
 use crate::dns::happy_eyeballs;
 use crate::error::{Error, Result};
 use crate::net::{connect_timeout, relay_bidirectional, tune_stream};
 use crate::protocol::Address;
 use crate::security::AclDecision;
 use crate::server::context::ServerContext;
+use crate::server::session::SessionKind;
 
 const MAX_HEADER: usize = 16 * 1024;
+const MAX_REQUEST_HEADERS: usize = 32;
+
+const PROXY_AUTH_REQUIRED: &[u8] = b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+Proxy-Authenticate: Basic realm=\"socks5-rs\"\r\n\
+Content-Length: 0\r\n\
+Connection: close\r\n\r\n";
 
 /// Accept HTTP CONNECT requests on `listen` until shutdown.
 pub fn spawn(
@@ -77,7 +87,7 @@ async fn handle_connection(
     tune_stream(&client, &cfg.server)?;
 
     let header = read_headers(&mut client).await?;
-    let mut headers = [httparse::EMPTY_HEADER; 16];
+    let mut headers = [httparse::EMPTY_HEADER; MAX_REQUEST_HEADERS];
     let mut req = Request::new(&mut headers);
     if req
         .parse(&header)
@@ -96,16 +106,97 @@ async fn handle_connection(
         .path
         .ok_or_else(|| Error::other("CONNECT missing authority"))?;
     let target = parse_authority(authority)?;
+    let credentials = basic_credentials(&req);
+
+    // Credentials are checked before the upstream connect so an unauthenticated
+    // client can never make the proxy open a socket on its behalf.
+    let auth = match authenticate(ctx, credentials, client_addr.ip()).await {
+        Ok(auth) => auth,
+        Err(e) => {
+            client.write_all(PROXY_AUTH_REQUIRED).await?;
+            tracing::warn!(client = %client_addr, error = %e, "http connect authentication failed");
+            ctx.metrics.record_error("http_connect");
+            return Err(e);
+        }
+    };
+    let _guard = auth.guard;
+    let principal = auth.principal;
 
     let (upstream, _) = connect_target(ctx, &cfg, &target).await?;
     client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await?;
 
+    let handle = ctx.sessions.register(
+        SessionKind::Tcp,
+        principal.username.clone(),
+        principal.uuid,
+        client_addr,
+        target.to_string(),
+    );
+    ctx.metrics.tcp_sessions.inc();
+
     let idle = cfg.server.idle_timeout;
     let pool = ctx.buffers.clone();
-    let _stats = relay_bidirectional(client, upstream, pool, idle).await?;
+    // An HTTP CONNECT tunnel is never reused for a second CONNECT, so end-of-stream
+    // always propagates.
+    let result = relay_bidirectional(client, upstream, pool, idle, true).await;
+    ctx.metrics.tcp_sessions.dec();
+
+    let stats = result?;
+    handle.update_bytes(stats.uploaded, stats.downloaded);
+    ctx.metrics.bytes_uploaded.inc_by(stats.uploaded);
+    ctx.metrics.bytes_downloaded.inc_by(stats.downloaded);
+    // Without this the bandwidth quota, which is checked at authentication time
+    // against recorded usage, could be bypassed by tunnelling over this listener.
+    ctx.users
+        .record_usage(principal.uuid, stats.uploaded, stats.downloaded)
+        .await;
+
+    tracing::info!(
+        user = %principal.username,
+        uploaded = stats.uploaded,
+        downloaded = stats.downloaded,
+        "http connect session closed"
+    );
     Ok(())
+}
+
+/// Apply the same credential policy as the SOCKS5 listener, so enabling this
+/// transport cannot turn the proxy into an open relay.
+async fn authenticate(
+    ctx: &Arc<ServerContext>,
+    credentials: Option<(String, String)>,
+    source: IpAddr,
+) -> Result<Authenticated> {
+    let auth = &ctx.authenticator;
+    match credentials {
+        Some((user, pass)) if auth.userpass_enabled() => {
+            auth.authenticate_userpass(&user, &pass, source).await
+        }
+        // Credentials offered but userpass is switched off entirely.
+        Some(_) if auth.allows_anonymous() => Ok(auth.anonymous()),
+        Some(_) => Err(Error::Auth("username/password auth is disabled".into())),
+        None if auth.allows_anonymous() => Ok(auth.anonymous()),
+        None => Err(Error::Auth("proxy authentication required".into())),
+    }
+}
+
+/// Decode `Proxy-Authorization: Basic base64(user:pass)`, if present and well-formed.
+fn basic_credentials(req: &Request) -> Option<(String, String)> {
+    let raw = req
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("proxy-authorization"))?
+        .value;
+    let (scheme, payload) = std::str::from_utf8(raw).ok()?.trim().split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let decoded = BASE64.decode(payload.trim()).ok()?;
+    // A password may contain ':', a username may not.
+    let (user, pass) = std::str::from_utf8(&decoded).ok()?.split_once(':')?;
+    Some((user.to_string(), pass.to_string()))
 }
 
 async fn read_headers(stream: &mut TcpStream) -> Result<Vec<u8>> {
@@ -156,11 +247,12 @@ async fn connect_target(
     if candidates.is_empty() {
         return Err(Error::Dns("no addresses resolved".into()));
     }
+    let acl = ctx.security.acl();
     let allowed: Vec<SocketAddr> = candidates
         .into_iter()
         .filter(|sa| {
             matches!(
-                ctx.security.acl.check_destination(sa.ip(), sa.port()),
+                acl.check_destination(sa.ip(), sa.port()),
                 AclDecision::Allow
             )
         })

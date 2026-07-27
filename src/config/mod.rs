@@ -122,8 +122,14 @@ pub struct ServerConfig {
     pub buffer_size: usize,
     /// Number of buffers to preallocate in the pool.
     pub buffer_pool_size: usize,
-    /// Allow multiple SOCKS5 requests on one authenticated TCP connection
-    /// (RFC 1928). After a CONNECT relay ends the client may issue another.
+    /// Allow multiple SOCKS5 requests on one authenticated TCP connection: after
+    /// a CONNECT relay ends the client may issue another.
+    ///
+    /// Off by default. Keeping the connection open for a second request means the
+    /// relay cannot forward end-of-stream to the client, which breaks TCP
+    /// half-close and delays EOF-delimited responses until the idle timeout.
+    /// Ordinary SOCKS5 clients open a fresh connection per CONNECT, so only turn
+    /// this on for a client that is known to reuse.
     pub connection_reuse: bool,
     /// Use Linux `TCP_FASTOPEN` on outbound upstream connects (Linux only).
     pub tcp_fastopen: bool,
@@ -147,7 +153,7 @@ impl Default for ServerConfig {
             max_connections: 1_000_000,
             buffer_size: 32 * 1024,
             buffer_pool_size: 1024,
-            connection_reuse: true,
+            connection_reuse: false,
             tcp_fastopen: false,
             zero_copy_splice: false,
         }
@@ -268,7 +274,7 @@ pub struct AclConfig {
 }
 
 /// Token-bucket rate limiting settings.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RateLimitConfig {
     /// Enable per-source-IP connection rate limiting.
@@ -290,7 +296,7 @@ impl Default for RateLimitConfig {
 }
 
 /// Brute-force / fail2ban-style protection.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BruteForceConfig {
     /// Enable auth-failure tracking and temporary IP bans.

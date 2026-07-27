@@ -35,6 +35,35 @@ async fn spawn_echo() -> SocketAddr {
     addr
 }
 
+/// Echo server that keeps echoing until the peer closes its write half, then
+/// closes its own side. Models an origin whose response is delimited by EOF.
+async fn spawn_streaming_echo() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if sock.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
 /// Runtime-generated password for integration tests (avoids hard-coded secrets in
 /// static analysis).
 fn test_password() -> String {
@@ -47,8 +76,16 @@ fn test_password() -> String {
     )
 }
 
-/// Boot the SOCKS5 server on an ephemeral port. Returns the proxy address and shutdown sender.
-async fn spawn_proxy_with(mut cfg: Config) -> (SocketAddr, watch::Sender<bool>) {
+async fn spawn_proxy_with(cfg: Config) -> (SocketAddr, watch::Sender<bool>) {
+    let (addr, tx, _shared) = spawn_proxy_reloadable(cfg).await;
+    (addr, tx)
+}
+
+/// Boot the SOCKS5 server on an ephemeral port. Returns the proxy address, the
+/// shutdown sender, and the shared config handle for hot-reload tests.
+async fn spawn_proxy_reloadable(
+    mut cfg: Config,
+) -> (SocketAddr, watch::Sender<bool>, SharedConfig) {
     cfg.server.listen = "127.0.0.1:0".parse().unwrap();
     cfg.server.workers = 1;
     cfg.server.reuse_port = false;
@@ -66,14 +103,14 @@ async fn spawn_proxy_with(mut cfg: Config) -> (SocketAddr, watch::Sender<bool>) 
 
     let shared = SharedConfig::new(cfg);
     let metrics = Metrics::new().unwrap();
-    let ctx = socks5::server::build_context(shared, metrics, None).unwrap();
+    let ctx = socks5::server::build_context(shared.clone(), metrics, None).unwrap();
 
     let (tx, rx) = watch::channel(false);
     tokio::spawn(async move {
         let _ = socks5::server::run(ctx, rx).await;
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
-    (addr, tx)
+    (addr, tx, shared)
 }
 
 async fn spawn_proxy() -> (SocketAddr, watch::Sender<bool>) {
@@ -186,6 +223,72 @@ async fn connect_relays_data_end_to_end() {
     let mut buf = vec![0u8; payload.len()];
     stream.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, payload, "echoed data must match through the relay");
+}
+
+/// A client that half-closes must still receive the origin's remaining data, and
+/// must then see the origin's own close rather than hanging until the idle timeout.
+#[tokio::test]
+async fn half_close_propagates_in_both_directions() {
+    let echo = spawn_streaming_echo().await;
+    let (proxy, _shutdown) = spawn_proxy().await;
+
+    let mut stream = socks5_connect(proxy, echo).await;
+    stream.write_all(b"LAST").await.unwrap();
+    stream.shutdown().await.unwrap();
+
+    let mut buf = [0u8; 4];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(
+        &buf, b"LAST",
+        "data sent before FIN must still be echoed back"
+    );
+
+    let mut tail = Vec::new();
+    let n = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut tail))
+        .await
+        .expect("relay must forward the origin's close instead of stalling")
+        .unwrap();
+    assert_eq!(n, 0, "no data expected after the origin closed");
+}
+
+/// Editing the ACL and reloading must take effect without a restart; the rules
+/// are compiled at boot, so a reload has to rebuild them.
+#[tokio::test]
+async fn acl_changes_apply_on_reload() {
+    let echo = spawn_echo().await;
+    let mut cfg = Config::default();
+    cfg.auth.allow_no_auth = true;
+    let (proxy, _shutdown, shared) = spawn_proxy_reloadable(cfg).await;
+
+    // Reachable to begin with.
+    drop(socks5_connect(proxy, echo).await);
+
+    let mut updated = (*shared.load()).clone();
+    updated.acl.deny_dst_ports.push(echo.port());
+    shared.store(updated);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let mut s = TcpStream::connect(proxy).await.unwrap();
+    s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut method = [0u8; 2];
+    s.read_exact(&mut method).await.unwrap();
+
+    let ip = match echo.ip() {
+        std::net::IpAddr::V4(v4) => v4.octets(),
+        _ => panic!("test uses ipv4"),
+    };
+    let mut req = vec![0x05, 0x01, 0x00, 0x01];
+    req.extend_from_slice(&ip);
+    req.extend_from_slice(&echo.port().to_be_bytes());
+    s.write_all(&req).await.unwrap();
+
+    let mut head = [0u8; 4];
+    s.read_exact(&mut head).await.unwrap();
+    assert_eq!(
+        head[1], 0x02,
+        "destination denied after reload must answer 0x02, got {:#04x}",
+        head[1]
+    );
 }
 
 #[tokio::test]
@@ -424,7 +527,10 @@ async fn bind_full_flow_second_reply_and_relay() {
 #[tokio::test]
 async fn connection_reuse_allows_second_connect() {
     let echo = spawn_echo().await;
-    let (proxy, _shutdown) = spawn_proxy().await;
+    let mut cfg = Config::default();
+    cfg.auth.allow_no_auth = true;
+    cfg.server.connection_reuse = true;
+    let (proxy, _shutdown) = spawn_proxy_with(cfg).await;
 
     let mut socks = TcpStream::connect(proxy).await.unwrap();
     socks.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
@@ -475,6 +581,106 @@ async fn http_connect_tunnel_relays_data() {
     );
 
     let payload = b"through http connect";
+    client.write_all(payload).await.unwrap();
+    let mut buf = vec![0u8; payload.len()];
+    client.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, payload);
+}
+
+/// Boot a proxy whose HTTP CONNECT listener requires username/password, matching
+/// the SOCKS5 default. Returns the listener address and the account's password.
+#[cfg(feature = "transport")]
+async fn spawn_http_connect_with_auth() -> (SocketAddr, String, watch::Sender<bool>) {
+    let password = test_password();
+    let mut cfg = Config::default();
+    cfg.auth.allow_no_auth = false;
+    cfg.auth.enable_userpass = true;
+    cfg.auth.static_users.push(StaticUser {
+        username: "alice".into(),
+        password_hash: socks5::users::hash_password(&password).unwrap(),
+    });
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = probe.local_addr().unwrap();
+    drop(probe);
+    cfg.transport.http_connect_listen = Some(http_addr);
+    let (_proxy, shutdown) = spawn_proxy_with(cfg).await;
+    (http_addr, password, shutdown)
+}
+
+#[cfg(feature = "transport")]
+fn basic_header(user: &str, password: &str) -> String {
+    use base64::Engine;
+    let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+    format!("Proxy-Authorization: Basic {token}\r\n")
+}
+
+#[cfg(feature = "transport")]
+async fn http_connect_status(listener: SocketAddr, authority: &str, auth_header: &str) -> String {
+    let mut client = TcpStream::connect(listener).await.unwrap();
+    let req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{auth_header}\r\n");
+    client.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = vec![0u8; 256];
+    let n = client.read(&mut resp).await.unwrap();
+    String::from_utf8_lossy(&resp[..n]).into_owned()
+}
+
+/// Without credentials the tunnel must be refused; otherwise enabling this
+/// listener on a public address would publish an open proxy.
+#[cfg(feature = "transport")]
+#[tokio::test]
+async fn http_connect_requires_credentials() {
+    let echo = spawn_echo().await;
+    let (http_addr, _password, _shutdown) = spawn_http_connect_with_auth().await;
+    let authority = format!("{}:{}", echo.ip(), echo.port());
+
+    let text = http_connect_status(http_addr, &authority, "").await;
+    assert!(
+        text.starts_with("HTTP/1.1 407"),
+        "unauthenticated CONNECT must be refused, got: {text}"
+    );
+    assert!(
+        text.to_ascii_lowercase()
+            .contains("proxy-authenticate: basic"),
+        "407 must carry a Basic challenge, got: {text}"
+    );
+}
+
+#[cfg(feature = "transport")]
+#[tokio::test]
+async fn http_connect_rejects_wrong_password() {
+    let echo = spawn_echo().await;
+    let (http_addr, _password, _shutdown) = spawn_http_connect_with_auth().await;
+    let authority = format!("{}:{}", echo.ip(), echo.port());
+
+    let header = basic_header("alice", "not-the-password");
+    let text = http_connect_status(http_addr, &authority, &header).await;
+    assert!(
+        text.starts_with("HTTP/1.1 407"),
+        "bad credentials must be refused, got: {text}"
+    );
+}
+
+#[cfg(feature = "transport")]
+#[tokio::test]
+async fn http_connect_accepts_valid_credentials() {
+    let echo = spawn_echo().await;
+    let (http_addr, password, _shutdown) = spawn_http_connect_with_auth().await;
+    let authority = format!("{}:{}", echo.ip(), echo.port());
+
+    let mut client = TcpStream::connect(http_addr).await.unwrap();
+    let header = basic_header("alice", &password);
+    let req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{header}\r\n");
+    client.write_all(req.as_bytes()).await.unwrap();
+
+    let mut resp = vec![0u8; 256];
+    let n = client.read(&mut resp).await.unwrap();
+    let text = String::from_utf8_lossy(&resp[..n]).into_owned();
+    assert!(
+        text.starts_with("HTTP/1.1 200"),
+        "valid credentials must be accepted, got: {text}"
+    );
+
+    let payload = b"authenticated http connect";
     client.write_all(payload).await.unwrap();
     let mut buf = vec![0u8; payload.len()];
     client.read_exact(&mut buf).await.unwrap();

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use notify::{Event, RecursiveMode, Watcher};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::Config;
 use crate::error::Result;
@@ -15,11 +15,14 @@ use crate::error::Result;
 ///
 /// Readers call [`SharedConfig::load`] to get an `Arc<Config>` that is valid for
 /// as long as they hold it; a concurrent reload replaces the pointer without
-/// affecting in-flight readers.
+/// affecting in-flight readers. Components that cache config-derived state (the
+/// ACL, the auth policy) instead watch [`SharedConfig::subscribe`] and rebuild
+/// themselves when the generation advances.
 #[derive(Clone)]
 pub struct SharedConfig {
     inner: Arc<ArcSwap<Config>>,
     path: Option<Arc<PathBuf>>,
+    generation: Arc<watch::Sender<u64>>,
 }
 
 impl SharedConfig {
@@ -28,6 +31,7 @@ impl SharedConfig {
         SharedConfig {
             inner: Arc::new(ArcSwap::from_pointee(config)),
             path: None,
+            generation: Arc::new(watch::Sender::new(0)),
         }
     }
 
@@ -37,6 +41,7 @@ impl SharedConfig {
         SharedConfig {
             inner: Arc::new(ArcSwap::from_pointee(config)),
             path: Some(Arc::new(path.into())),
+            generation: Arc::new(watch::Sender::new(0)),
         }
     }
 
@@ -45,9 +50,15 @@ impl SharedConfig {
         self.inner.load_full()
     }
 
-    /// Atomically replace the current snapshot.
+    /// Atomically replace the current snapshot and notify subscribers.
     pub fn store(&self, config: Config) {
         self.inner.store(Arc::new(config));
+        self.generation.send_modify(|g| *g += 1);
+    }
+
+    /// Observe configuration swaps. The value is a monotonic generation counter.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.generation.subscribe()
     }
 
     /// Reload from the backing file (if any), validating before swapping.

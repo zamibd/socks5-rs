@@ -14,6 +14,26 @@ Clients send a standard HTTP/1.1 `CONNECT host:port` request. On success the
 server responds with `HTTP/1.1 200 Connection Established` and relays bytes
 bidirectionally. This is **not** SOCKS5 framing — it is RFC 7231 tunnel semantics.
 
+### Authentication
+
+The listener enforces the same `auth` policy as the SOCKS5 port. Credentials
+travel in a `Proxy-Authorization: Basic base64(user:pass)` header, which is what
+`curl -x http://user:pass@host:8080` and every standard HTTP proxy client sends:
+
+```bash
+curl -x http://alice:secret@proxy.example.com:8080 https://example.com
+```
+
+With `auth.enable_userpass: true` (the default) a request without valid
+credentials is answered with `407 Proxy Authentication Required` and a
+`Proxy-Authenticate: Basic` challenge, before any upstream socket is opened.
+Failures count toward the same per-source `brute_force` ban as SOCKS5, and the
+session is subject to the user's concurrency limit and bandwidth quota.
+
+Set `auth.allow_no_auth: true` to accept unauthenticated tunnels. Only do that
+on a loopback or otherwise restricted bind address — on a public interface it
+makes the listener an open proxy.
+
 Build with:
 
 ```bash
@@ -100,8 +120,15 @@ Enables best-effort `TCP_FASTOPEN_CONNECT` on outbound upstream connects (Linux)
 
 ```yaml
 server:
-  connection_reuse: true   # default
+  connection_reuse: false  # default
 ```
 
 After a CONNECT relay completes, the same authenticated TCP connection may issue
-another SOCKS5 request (RFC 1928).
+another SOCKS5 request.
+
+This is off by default because it is incompatible with correct tunnel
+end-of-stream semantics. Holding the client connection open for a possible second
+request means the relay cannot forward the upstream's FIN, so TCP half-close does
+not work and a client reading an EOF-delimited response (`Connection: close`)
+waits for the idle timeout instead of the origin's close. Ordinary SOCKS5 clients
+open a fresh connection per CONNECT and never benefit from reuse.
