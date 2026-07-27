@@ -8,7 +8,7 @@
 //! full-cone NAT behavior. The association lives as long as the TCP control
 //! connection stays open (or until the idle timeout).
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -55,7 +55,15 @@ where
         .map_err(|e| Error::other(format!("udp relay local_addr: {e}")))?;
 
     // Outbound socket used to reach targets (full-cone: one per association).
-    let outbound = UdpSocket::bind(SocketAddr::new(relay_bind_ip, 0))
+    // Bind the wildcard address rather than the control connection's local IP so
+    // the kernel picks the source interface from the route to each destination.
+    // Pinning it breaks multi-homed/policy-routed hosts, and makes egress
+    // impossible when the control connection arrived over loopback.
+    let outbound_bind = match relay_bind_ip {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    };
+    let outbound = UdpSocket::bind(SocketAddr::new(outbound_bind, 0))
         .await
         .map_err(|e| Error::other(format!("udp outbound bind: {e}")))?;
 
