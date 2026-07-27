@@ -71,6 +71,49 @@ impl Authenticator {
         self.policy.store(Arc::new(AuthPolicy::from_config(cfg)));
     }
 
+    /// Whether the current policy admits sessions that present no credentials.
+    pub fn allows_anonymous(&self) -> bool {
+        self.policy.load().allow_no_auth
+    }
+
+    /// Whether the current policy accepts username/password credentials.
+    pub fn userpass_enabled(&self) -> bool {
+        self.policy.load().enable_userpass
+    }
+
+    /// An unauthenticated session: the nil principal holding an unlimited slot.
+    pub fn anonymous(&self) -> Authenticated {
+        Authenticated {
+            principal: Principal::anonymous(),
+            guard: self.anonymous_guard(),
+        }
+    }
+
+    /// Verify credentials carried by a transport that does its own framing, such
+    /// as the HTTP `CONNECT` listener's `Proxy-Authorization` header.
+    ///
+    /// Brute-force accounting is applied exactly as for SOCKS5, so failures on
+    /// either listener count toward the same per-source ban.
+    pub async fn authenticate_userpass(
+        &self,
+        username: &str,
+        password: &str,
+        source: IpAddr,
+    ) -> Result<Authenticated> {
+        match self.users.authenticate(username, password).await {
+            Ok((principal, guard)) => {
+                self.security.brute_force().record_success(source);
+                Ok(Authenticated { principal, guard })
+            }
+            Err(e) => {
+                if self.security.brute_force().record_failure(source) {
+                    tracing::warn!(%source, "brute-force threshold reached; IP banned");
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Select the method to use given the client's offered methods, honoring a
     /// security-first preference order: userpass > gssapi > none.
     fn select_method(&self, req: &MethodRequest) -> u8 {
@@ -117,25 +160,11 @@ impl Authenticator {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let creds = userpass::read_credentials(stream).await?;
-        match self
-            .users
-            .authenticate(&creds.username, &creds.password)
-            .await
-        {
-            Ok((principal, guard)) => {
-                userpass::write_status(stream, true).await?;
-                self.security.brute_force().record_success(source);
-                Ok(Authenticated { principal, guard })
-            }
-            Err(e) => {
-                userpass::write_status(stream, false).await?;
-                let banned = self.security.brute_force().record_failure(source);
-                if banned {
-                    tracing::warn!(%source, "brute-force threshold reached; IP banned");
-                }
-                Err(e)
-            }
-        }
+        let result = self
+            .authenticate_userpass(&creds.username, &creds.password, source)
+            .await;
+        userpass::write_status(stream, result.is_ok()).await?;
+        result
     }
 
     /// A concurrency guard for anonymous sessions (nil UUID, no limit).

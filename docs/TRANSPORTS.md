@@ -14,6 +14,26 @@ Clients send a standard HTTP/1.1 `CONNECT host:port` request. On success the
 server responds with `HTTP/1.1 200 Connection Established` and relays bytes
 bidirectionally. This is **not** SOCKS5 framing — it is RFC 7231 tunnel semantics.
 
+### Authentication
+
+The listener enforces the same `auth` policy as the SOCKS5 port. Credentials
+travel in a `Proxy-Authorization: Basic base64(user:pass)` header, which is what
+`curl -x http://user:pass@host:8080` and every standard HTTP proxy client sends:
+
+```bash
+curl -x http://alice:secret@proxy.example.com:8080 https://example.com
+```
+
+With `auth.enable_userpass: true` (the default) a request without valid
+credentials is answered with `407 Proxy Authentication Required` and a
+`Proxy-Authenticate: Basic` challenge, before any upstream socket is opened.
+Failures count toward the same per-source `brute_force` ban as SOCKS5, and the
+session is subject to the user's concurrency limit and bandwidth quota.
+
+Set `auth.allow_no_auth: true` to accept unauthenticated tunnels. Only do that
+on a loopback or otherwise restricted bind address — on a public interface it
+makes the listener an open proxy.
+
 Build with:
 
 ```bash

@@ -586,3 +586,103 @@ async fn http_connect_tunnel_relays_data() {
     client.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, payload);
 }
+
+/// Boot a proxy whose HTTP CONNECT listener requires username/password, matching
+/// the SOCKS5 default. Returns the listener address and the account's password.
+#[cfg(feature = "transport")]
+async fn spawn_http_connect_with_auth() -> (SocketAddr, String, watch::Sender<bool>) {
+    let password = test_password();
+    let mut cfg = Config::default();
+    cfg.auth.allow_no_auth = false;
+    cfg.auth.enable_userpass = true;
+    cfg.auth.static_users.push(StaticUser {
+        username: "alice".into(),
+        password_hash: socks5::users::hash_password(&password).unwrap(),
+    });
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = probe.local_addr().unwrap();
+    drop(probe);
+    cfg.transport.http_connect_listen = Some(http_addr);
+    let (_proxy, shutdown) = spawn_proxy_with(cfg).await;
+    (http_addr, password, shutdown)
+}
+
+#[cfg(feature = "transport")]
+fn basic_header(user: &str, password: &str) -> String {
+    use base64::Engine;
+    let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+    format!("Proxy-Authorization: Basic {token}\r\n")
+}
+
+#[cfg(feature = "transport")]
+async fn http_connect_status(listener: SocketAddr, authority: &str, auth_header: &str) -> String {
+    let mut client = TcpStream::connect(listener).await.unwrap();
+    let req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{auth_header}\r\n");
+    client.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = vec![0u8; 256];
+    let n = client.read(&mut resp).await.unwrap();
+    String::from_utf8_lossy(&resp[..n]).into_owned()
+}
+
+/// Without credentials the tunnel must be refused; otherwise enabling this
+/// listener on a public address would publish an open proxy.
+#[cfg(feature = "transport")]
+#[tokio::test]
+async fn http_connect_requires_credentials() {
+    let echo = spawn_echo().await;
+    let (http_addr, _password, _shutdown) = spawn_http_connect_with_auth().await;
+    let authority = format!("{}:{}", echo.ip(), echo.port());
+
+    let text = http_connect_status(http_addr, &authority, "").await;
+    assert!(
+        text.starts_with("HTTP/1.1 407"),
+        "unauthenticated CONNECT must be refused, got: {text}"
+    );
+    assert!(
+        text.to_ascii_lowercase()
+            .contains("proxy-authenticate: basic"),
+        "407 must carry a Basic challenge, got: {text}"
+    );
+}
+
+#[cfg(feature = "transport")]
+#[tokio::test]
+async fn http_connect_rejects_wrong_password() {
+    let echo = spawn_echo().await;
+    let (http_addr, _password, _shutdown) = spawn_http_connect_with_auth().await;
+    let authority = format!("{}:{}", echo.ip(), echo.port());
+
+    let header = basic_header("alice", "not-the-password");
+    let text = http_connect_status(http_addr, &authority, &header).await;
+    assert!(
+        text.starts_with("HTTP/1.1 407"),
+        "bad credentials must be refused, got: {text}"
+    );
+}
+
+#[cfg(feature = "transport")]
+#[tokio::test]
+async fn http_connect_accepts_valid_credentials() {
+    let echo = spawn_echo().await;
+    let (http_addr, password, _shutdown) = spawn_http_connect_with_auth().await;
+    let authority = format!("{}:{}", echo.ip(), echo.port());
+
+    let mut client = TcpStream::connect(http_addr).await.unwrap();
+    let header = basic_header("alice", &password);
+    let req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{header}\r\n");
+    client.write_all(req.as_bytes()).await.unwrap();
+
+    let mut resp = vec![0u8; 256];
+    let n = client.read(&mut resp).await.unwrap();
+    let text = String::from_utf8_lossy(&resp[..n]).into_owned();
+    assert!(
+        text.starts_with("HTTP/1.1 200"),
+        "valid credentials must be accepted, got: {text}"
+    );
+
+    let payload = b"authenticated http connect";
+    client.write_all(payload).await.unwrap();
+    let mut buf = vec![0u8; payload.len()];
+    client.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, payload);
+}

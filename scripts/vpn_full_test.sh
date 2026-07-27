@@ -1310,27 +1310,68 @@ PY
 # ═════════════════════════════════════════ 12. alternate transports ══════════
 sect "12. Alternate transports"
 
-python3 - "$P_HTTPC" "$http4" <<'PY' && ok "HTTP CONNECT tunnel relays to the origin" || bad "HTTP CONNECT transport"
-import sys, socket, s5
+python3 - "$P_HTTPC" "$http4" <<'PY' && ok "HTTP CONNECT without credentials refused with 407 (not an open proxy)" || bad "HTTP CONNECT open-proxy guard"
+import sys, socket
 port, hp = int(sys.argv[1]), int(sys.argv[2])
 s = socket.create_connection(("127.0.0.1", port), timeout=10); s.settimeout(10)
 s.sendall(f"CONNECT 127.0.0.1:{hp} HTTP/1.1\r\nHost: 127.0.0.1:{hp}\r\n\r\n".encode())
 hdr = b""
 while b"\r\n\r\n" not in hdr:
+    c = s.recv(1024)
+    if not c: break
+    hdr += c
+assert b"407" in hdr.split(b"\r\n")[0], hdr[:80]
+assert b"proxy-authenticate: basic" in hdr.lower(), "407 must carry a Basic challenge"
+PY
+
+python3 - "$P_HTTPC" "$VPN_USER" <<'PY' && ok "HTTP CONNECT with a wrong password refused with 407" || bad "HTTP CONNECT bad-credential guard"
+import sys, socket, base64
+port, user = int(sys.argv[1]), sys.argv[2]
+tok = base64.b64encode(f"{user}:wrong-password".encode()).decode()
+s = socket.create_connection(("127.0.0.1", port), timeout=10); s.settimeout(10)
+s.sendall(f"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic {tok}\r\n\r\n".encode())
+hdr = b""
+while b"\r\n\r\n" not in hdr:
+    c = s.recv(1024)
+    if not c: break
+    hdr += c
+assert b"407" in hdr.split(b"\r\n")[0], hdr[:80]
+PY
+
+python3 - "$P_HTTPC" "$http4" "$VPN_USER" "$VPN_PW" <<'PY' && ok "HTTP CONNECT with valid credentials relays to the origin" || bad "HTTP CONNECT transport"
+import sys, socket, base64, s5
+port, hp, user, pw = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
+tok = base64.b64encode(f"{user}:{pw}".encode()).decode()
+s = socket.create_connection(("127.0.0.1", port), timeout=10); s.settimeout(10)
+s.sendall(f"CONNECT 127.0.0.1:{hp} HTTP/1.1\r\nHost: 127.0.0.1:{hp}\r\nProxy-Authorization: Basic {tok}\r\n\r\n".encode())
+hdr = b""
+while b"\r\n\r\n" not in hdr:
     hdr += s.recv(1024)
-assert b"200" in hdr.split(b"\r\n")[0], hdr[:60]
+assert b"200" in hdr.split(b"\r\n")[0], hdr[:80]
 assert b"ORIGIN-OK" in s5.http_get(s, "127.0.0.1")
 PY
 
-python3 - "$P_HTTPC" <<'PY' && ok "HTTP CONNECT tunnels a real TLS site" || bad "HTTP CONNECT to internet"
-import sys, socket, s5
-s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=20); s.settimeout(20)
-s.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+python3 - "$P_HTTPC" "$VPN_USER" "$VPN_PW" <<'PY' && ok "HTTP CONNECT tunnels a real TLS site" || bad "HTTP CONNECT to internet"
+import sys, socket, base64, s5
+port, user, pw = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+tok = base64.b64encode(f"{user}:{pw}".encode()).decode()
+s = socket.create_connection(("127.0.0.1", port), timeout=20); s.settimeout(20)
+s.sendall(f"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic {tok}\r\n\r\n".encode())
 hdr = b""
 while b"\r\n\r\n" not in hdr:
     hdr += s.recv(1024)
 assert b"200" in hdr
 assert s5.https_get(s, "example.com").startswith(b"HTTP/1.")
+PY
+
+python3 - "$P_HTTPC" "$VPN_USER" "$VPN_PW" <<'PY' && ok "curl-style proxy URL works through HTTP CONNECT" || bad "curl proxy compatibility"
+import sys, subprocess
+port, user, pw = sys.argv[1], sys.argv[2], sys.argv[3]
+r = subprocess.run(
+    ["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "25",
+     "-x", f"http://{user}:{pw}@127.0.0.1:{port}", "https://example.com"],
+    capture_output=True, text=True)
+assert r.stdout.strip() == "200", f"curl got {r.stdout.strip()!r} {r.stderr.strip()}"
 PY
 
 python3 - "$P_HTTPC" <<'PY' && ok "non-CONNECT method rejected with 405" || bad "HTTP CONNECT method guard"
