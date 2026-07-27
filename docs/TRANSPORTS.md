@@ -100,8 +100,15 @@ Enables best-effort `TCP_FASTOPEN_CONNECT` on outbound upstream connects (Linux)
 
 ```yaml
 server:
-  connection_reuse: true   # default
+  connection_reuse: false  # default
 ```
 
 After a CONNECT relay completes, the same authenticated TCP connection may issue
-another SOCKS5 request (RFC 1928).
+another SOCKS5 request.
+
+This is off by default because it is incompatible with correct tunnel
+end-of-stream semantics. Holding the client connection open for a possible second
+request means the relay cannot forward the upstream's FIN, so TCP half-close does
+not work and a client reading an EOF-delimited response (`Connection: close`)
+waits for the idle timeout instead of the origin's close. Ordinary SOCKS5 clients
+open a fresh connection per CONNECT and never benefit from reuse.

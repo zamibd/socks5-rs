@@ -61,26 +61,38 @@ where
     let idle = cfg.server.idle_timeout;
     let pool = ctx.buffers.clone();
 
-    let result = relay_with_accounting(ctx, client, upstream, pool, idle, principal, &handle).await;
+    let result = relay_with_accounting(
+        ctx,
+        client,
+        upstream,
+        pool,
+        idle,
+        !cfg.server.connection_reuse,
+        principal,
+        &handle,
+    )
+    .await;
 
     ctx.metrics.tcp_sessions.dec();
     result
 }
 
 /// Relay and account bytes to metrics, session, and user usage.
+#[allow(clippy::too_many_arguments)]
 async fn relay_with_accounting<S>(
     ctx: &Arc<ServerContext>,
     client: &mut S,
     upstream: TcpStream,
     pool: crate::net::BufferPool,
     idle: std::time::Duration,
+    propagate_close: bool,
     principal: &Principal,
     handle: &SessionHandle,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let stats = relay_bidirectional(&mut *client, upstream, pool, idle).await?;
+    let stats = relay_bidirectional(&mut *client, upstream, pool, idle, propagate_close).await?;
 
     handle.update_bytes(stats.uploaded, stats.downloaded);
     ctx.metrics.bytes_uploaded.inc_by(stats.uploaded);
@@ -126,7 +138,7 @@ async fn connect_target(
     let allowed: Vec<SocketAddr> = candidates
         .into_iter()
         .filter(
-            |sa| match ctx.security.acl.check_destination(sa.ip(), sa.port()) {
+            |sa| match ctx.security.acl().check_destination(sa.ip(), sa.port()) {
                 AclDecision::Allow => true,
                 AclDecision::Deny(reason) => {
                     tracing::warn!(dest = %sa, reason, "destination denied by ACL");

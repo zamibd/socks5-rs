@@ -104,7 +104,9 @@ async fn handle_connection(
 
     let idle = cfg.server.idle_timeout;
     let pool = ctx.buffers.clone();
-    let _stats = relay_bidirectional(client, upstream, pool, idle).await?;
+    // An HTTP CONNECT tunnel is never reused for a second CONNECT, so end-of-stream
+    // always propagates.
+    let _stats = relay_bidirectional(client, upstream, pool, idle, true).await?;
     Ok(())
 }
 
@@ -156,11 +158,12 @@ async fn connect_target(
     if candidates.is_empty() {
         return Err(Error::Dns("no addresses resolved".into()));
     }
+    let acl = ctx.security.acl();
     let allowed: Vec<SocketAddr> = candidates
         .into_iter()
         .filter(|sa| {
             matches!(
-                ctx.security.acl.check_destination(sa.ip(), sa.port()),
+                acl.check_destination(sa.ip(), sa.port()),
                 AclDecision::Allow
             )
         })

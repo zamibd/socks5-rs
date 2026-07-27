@@ -35,6 +35,35 @@ async fn spawn_echo() -> SocketAddr {
     addr
 }
 
+/// Echo server that keeps echoing until the peer closes its write half, then
+/// closes its own side. Models an origin whose response is delimited by EOF.
+async fn spawn_streaming_echo() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if sock.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
 /// Runtime-generated password for integration tests (avoids hard-coded secrets in
 /// static analysis).
 fn test_password() -> String {
@@ -47,8 +76,16 @@ fn test_password() -> String {
     )
 }
 
-/// Boot the SOCKS5 server on an ephemeral port. Returns the proxy address and shutdown sender.
-async fn spawn_proxy_with(mut cfg: Config) -> (SocketAddr, watch::Sender<bool>) {
+async fn spawn_proxy_with(cfg: Config) -> (SocketAddr, watch::Sender<bool>) {
+    let (addr, tx, _shared) = spawn_proxy_reloadable(cfg).await;
+    (addr, tx)
+}
+
+/// Boot the SOCKS5 server on an ephemeral port. Returns the proxy address, the
+/// shutdown sender, and the shared config handle for hot-reload tests.
+async fn spawn_proxy_reloadable(
+    mut cfg: Config,
+) -> (SocketAddr, watch::Sender<bool>, SharedConfig) {
     cfg.server.listen = "127.0.0.1:0".parse().unwrap();
     cfg.server.workers = 1;
     cfg.server.reuse_port = false;
@@ -66,14 +103,14 @@ async fn spawn_proxy_with(mut cfg: Config) -> (SocketAddr, watch::Sender<bool>) 
 
     let shared = SharedConfig::new(cfg);
     let metrics = Metrics::new().unwrap();
-    let ctx = socks5::server::build_context(shared, metrics, None).unwrap();
+    let ctx = socks5::server::build_context(shared.clone(), metrics, None).unwrap();
 
     let (tx, rx) = watch::channel(false);
     tokio::spawn(async move {
         let _ = socks5::server::run(ctx, rx).await;
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
-    (addr, tx)
+    (addr, tx, shared)
 }
 
 async fn spawn_proxy() -> (SocketAddr, watch::Sender<bool>) {
@@ -186,6 +223,72 @@ async fn connect_relays_data_end_to_end() {
     let mut buf = vec![0u8; payload.len()];
     stream.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, payload, "echoed data must match through the relay");
+}
+
+/// A client that half-closes must still receive the origin's remaining data, and
+/// must then see the origin's own close rather than hanging until the idle timeout.
+#[tokio::test]
+async fn half_close_propagates_in_both_directions() {
+    let echo = spawn_streaming_echo().await;
+    let (proxy, _shutdown) = spawn_proxy().await;
+
+    let mut stream = socks5_connect(proxy, echo).await;
+    stream.write_all(b"LAST").await.unwrap();
+    stream.shutdown().await.unwrap();
+
+    let mut buf = [0u8; 4];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(
+        &buf, b"LAST",
+        "data sent before FIN must still be echoed back"
+    );
+
+    let mut tail = Vec::new();
+    let n = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut tail))
+        .await
+        .expect("relay must forward the origin's close instead of stalling")
+        .unwrap();
+    assert_eq!(n, 0, "no data expected after the origin closed");
+}
+
+/// Editing the ACL and reloading must take effect without a restart; the rules
+/// are compiled at boot, so a reload has to rebuild them.
+#[tokio::test]
+async fn acl_changes_apply_on_reload() {
+    let echo = spawn_echo().await;
+    let mut cfg = Config::default();
+    cfg.auth.allow_no_auth = true;
+    let (proxy, _shutdown, shared) = spawn_proxy_reloadable(cfg).await;
+
+    // Reachable to begin with.
+    drop(socks5_connect(proxy, echo).await);
+
+    let mut updated = (*shared.load()).clone();
+    updated.acl.deny_dst_ports.push(echo.port());
+    shared.store(updated);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let mut s = TcpStream::connect(proxy).await.unwrap();
+    s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut method = [0u8; 2];
+    s.read_exact(&mut method).await.unwrap();
+
+    let ip = match echo.ip() {
+        std::net::IpAddr::V4(v4) => v4.octets(),
+        _ => panic!("test uses ipv4"),
+    };
+    let mut req = vec![0x05, 0x01, 0x00, 0x01];
+    req.extend_from_slice(&ip);
+    req.extend_from_slice(&echo.port().to_be_bytes());
+    s.write_all(&req).await.unwrap();
+
+    let mut head = [0u8; 4];
+    s.read_exact(&mut head).await.unwrap();
+    assert_eq!(
+        head[1], 0x02,
+        "destination denied after reload must answer 0x02, got {:#04x}",
+        head[1]
+    );
 }
 
 #[tokio::test]
@@ -424,7 +527,10 @@ async fn bind_full_flow_second_reply_and_relay() {
 #[tokio::test]
 async fn connection_reuse_allows_second_connect() {
     let echo = spawn_echo().await;
-    let (proxy, _shutdown) = spawn_proxy().await;
+    let mut cfg = Config::default();
+    cfg.auth.allow_no_auth = true;
+    cfg.server.connection_reuse = true;
+    let (proxy, _shutdown) = spawn_proxy_with(cfg).await;
 
     let mut socks = TcpStream::connect(proxy).await.unwrap();
     socks.write_all(&[0x05, 0x01, 0x00]).await.unwrap();

@@ -7,13 +7,14 @@ pub mod userpass;
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::config::AuthConfig;
 use crate::error::{Error, Result, SocksError};
 use crate::protocol::consts::*;
 use crate::protocol::{MethodRequest, write_method_reply};
-use crate::security::BruteForceGuard;
+use crate::security::SecurityContext;
 use crate::users::{ConcurrencyGuard, Principal, UserManager};
 
 /// Outcome of a successful authentication.
@@ -24,14 +25,31 @@ pub struct Authenticated {
     pub guard: ConcurrencyGuard,
 }
 
-/// The authenticator combines the negotiation policy with the user store and
-/// brute-force guard.
-pub struct Authenticator {
-    users: Arc<UserManager>,
-    brute_force: Arc<BruteForceGuard>,
+/// Which SOCKS5 authentication methods the server will accept.
+#[derive(Clone, Copy)]
+struct AuthPolicy {
     allow_no_auth: bool,
     enable_userpass: bool,
     enable_gssapi: bool,
+}
+
+impl AuthPolicy {
+    fn from_config(cfg: &AuthConfig) -> AuthPolicy {
+        AuthPolicy {
+            allow_no_auth: cfg.allow_no_auth,
+            enable_userpass: cfg.enable_userpass,
+            enable_gssapi: cfg.enable_gssapi,
+        }
+    }
+}
+
+/// The authenticator combines the negotiation policy with the user store and
+/// brute-force guard. The policy is swappable so a config reload takes effect on
+/// the next handshake.
+pub struct Authenticator {
+    users: Arc<UserManager>,
+    security: SecurityContext,
+    policy: ArcSwap<AuthPolicy>,
 }
 
 impl Authenticator {
@@ -39,25 +57,29 @@ impl Authenticator {
     pub fn new(
         cfg: &AuthConfig,
         users: Arc<UserManager>,
-        brute_force: Arc<BruteForceGuard>,
+        security: SecurityContext,
     ) -> Authenticator {
         Authenticator {
             users,
-            brute_force,
-            allow_no_auth: cfg.allow_no_auth,
-            enable_userpass: cfg.enable_userpass,
-            enable_gssapi: cfg.enable_gssapi,
+            security,
+            policy: ArcSwap::from_pointee(AuthPolicy::from_config(cfg)),
         }
+    }
+
+    /// Adopt a new authentication policy.
+    pub fn reload(&self, cfg: &AuthConfig) {
+        self.policy.store(Arc::new(AuthPolicy::from_config(cfg)));
     }
 
     /// Select the method to use given the client's offered methods, honoring a
     /// security-first preference order: userpass > gssapi > none.
     fn select_method(&self, req: &MethodRequest) -> u8 {
-        if self.enable_userpass && req.offers(AUTH_METHOD_USERPASS) {
+        let policy = self.policy.load();
+        if policy.enable_userpass && req.offers(AUTH_METHOD_USERPASS) {
             AUTH_METHOD_USERPASS
-        } else if self.enable_gssapi && req.offers(AUTH_METHOD_GSSAPI) {
+        } else if policy.enable_gssapi && req.offers(AUTH_METHOD_GSSAPI) {
             AUTH_METHOD_GSSAPI
-        } else if self.allow_no_auth && req.offers(AUTH_METHOD_NONE) {
+        } else if policy.allow_no_auth && req.offers(AUTH_METHOD_NONE) {
             AUTH_METHOD_NONE
         } else {
             AUTH_METHOD_NO_ACCEPTABLE
@@ -102,12 +124,12 @@ impl Authenticator {
         {
             Ok((principal, guard)) => {
                 userpass::write_status(stream, true).await?;
-                self.brute_force.record_success(source);
+                self.security.brute_force().record_success(source);
                 Ok(Authenticated { principal, guard })
             }
             Err(e) => {
                 userpass::write_status(stream, false).await?;
-                let banned = self.brute_force.record_failure(source);
+                let banned = self.security.brute_force().record_failure(source);
                 if banned {
                     tracing::warn!(%source, "brute-force threshold reached; IP banned");
                 }

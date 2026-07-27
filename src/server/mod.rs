@@ -45,7 +45,7 @@ pub fn build_context(
     let authenticator = Arc::new(Authenticator::new(
         &cfg.auth,
         users.clone(),
-        security.brute_force.clone(),
+        security.clone(),
     ));
     let resolver = Arc::new(Resolver::new(&cfg.dns)?);
     let buffers = BufferPool::new(cfg.server.buffer_size, cfg.server.buffer_pool_size);
@@ -62,6 +62,37 @@ pub fn build_context(
         sessions,
         database,
     }))
+}
+
+/// Rebuild the state that is derived from configuration whenever a reload swaps
+/// in a new snapshot (SIGHUP, the file watcher, or `POST /api/reload`).
+///
+/// Values read straight off `ctx.config` are picked up automatically; the ACL,
+/// auth policy, and inline user list are compiled once and so must be rebuilt
+/// here. Listener addresses, worker counts, and TLS material still require a
+/// restart.
+fn spawn_reload_applier(ctx: Arc<ServerContext>, mut shutdown: watch::Receiver<bool>) {
+    let mut changes = ctx.config.subscribe();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
+            let cfg = ctx.config.load();
+            if let Err(e) = ctx.security.reload(&cfg) {
+                tracing::error!(error = %e, "security reload failed; previous rules kept");
+                continue;
+            }
+            ctx.authenticator.reload(&cfg.auth);
+            ctx.users.reload_static_users(&cfg.auth);
+            tracing::info!("access rules and auth policy reloaded");
+        }
+    });
 }
 
 /// Run the SOCKS5 server until `shutdown` fires, then drain gracefully.
@@ -98,6 +129,8 @@ pub async fn run(ctx: Arc<ServerContext>, mut shutdown: watch::Receiver<bool>) -
         tls = cfg.tls.enabled,
         "starting SOCKS5 server"
     );
+
+    spawn_reload_applier(ctx.clone(), shutdown.clone());
 
     let mut handles = Vec::with_capacity(workers);
     for worker_id in 0..workers {

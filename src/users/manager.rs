@@ -68,6 +68,16 @@ impl UserManager {
         })
     }
 
+    /// Replace the inline config users after a configuration reload. Database
+    /// users are unaffected; they are read live on every authentication.
+    pub fn reload_static_users(&self, cfg: &AuthConfig) {
+        self.static_users.clear();
+        for u in &cfg.static_users {
+            self.static_users
+                .insert(u.username.clone(), u.password_hash.clone());
+        }
+    }
+
     /// Authenticate a username/password pair. On success returns a [`Principal`]
     /// and an RAII [`ConcurrencyGuard`] that decrements the live counter on drop.
     pub async fn authenticate(

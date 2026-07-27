@@ -89,6 +89,7 @@ where
         upstream,
         ctx.buffers.clone(),
         cfg.server.idle_timeout,
+        !cfg.server.connection_reuse,
     )
     .await?;
 

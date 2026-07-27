@@ -57,6 +57,11 @@ where
         .await
         {
             Ok(Ok(req)) => req,
+            // A client that is done simply closes the connection; that is not an
+            // error and must not draw a SOCKS5 error frame in reply.
+            Ok(Err(Error::Io(e))) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Ok(());
+            }
             Ok(Err(e)) => {
                 let _ = send_error_reply(&mut stream, &e).await;
                 return Err(e);
