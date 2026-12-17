@@ -21,9 +21,11 @@ ignore = [
     # the optional TLS stack for PEM parsing; tracked for migration to
     # rustls-pki-types. No known security impact.
     "RUSTSEC-2025-0134",
-    # Transitive via jsonwebtoken's rust_crypto feature (RS256/ECDSA support).
-    # socks5-rs issues HS256 JWTs only; the rsa crate is not used on our code path.
-    "RUSTSEC-2023-0071",
+    # chrono is flagged unmaintained (not a vulnerability) and no successor
+    # release exists. It is a direct dependency and is also required by sqlx's
+    # `chrono` feature for timestamp columns; tracked for migration to `time`/
+    # `jiff` once sqlx support lands. No known security impact.
+    "RUSTSEC-2026-0543",
 ]
 
 [licenses]
