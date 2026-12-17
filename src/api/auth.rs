@@ -45,22 +45,18 @@ pub fn issue_jwt(state: &ApiState, subject: &str, role: &str) -> Result<String, 
         iat: now,
         exp: now + state.jwt_ttl.as_secs() as i64,
     };
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(state.jwt_secret.as_bytes()),
-    )
-    .map_err(|e| ApiError::internal(format!("jwt encode: {e}")))
+    let key = EncodingKey::from_secret(state.jwt_secret.as_bytes())
+        .map_err(|e| ApiError::internal(format!("jwt key: {e}")))?;
+    encode(&Header::default(), &claims, &key)
+        .map_err(|e| ApiError::internal(format!("jwt encode: {e}")))
 }
 
 /// Verify a JWT and return its claims.
 fn verify_jwt(state: &ApiState, token: &str) -> Result<Claims, ApiError> {
-    let data = decode::<Claims>(
-        token,
-        &DecodingKey::from_secret(state.jwt_secret.as_bytes()),
-        &Validation::default(),
-    )
-    .map_err(|_| ApiError::unauthorized("invalid or expired token"))?;
+    let key = DecodingKey::from_secret(state.jwt_secret.as_bytes())
+        .map_err(|_| ApiError::unauthorized("invalid or expired token"))?;
+    let data = decode::<Claims>(token, &key, &Validation::default())
+        .map_err(|_| ApiError::unauthorized("invalid or expired token"))?;
     Ok(data.claims)
 }
 

@@ -49,7 +49,15 @@ pub fn build_acceptor(cfg: &TlsConfig) -> Result<TlsAcceptor> {
     let certs = load_certs(cert_path)?;
     let key = load_key(key_path)?;
 
-    let builder = RustlsServerConfig::builder();
+    // `ring` is the only provider compiled in (see Cargo.toml); pass it
+    // explicitly rather than relying on the deprecated process-default lookup.
+    // rustls deprecates the ring provider only because it lacks post-quantum
+    // key exchange; switching to aws-lc-rs would add a C/CMake build dependency.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = RustlsServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Tls(format!("protocol versions: {e}")))?;
 
     let server_config = if cfg.require_client_cert {
         let ca_path = cfg
@@ -62,7 +70,7 @@ pub fn build_acceptor(cfg: &TlsConfig) -> Result<TlsAcceptor> {
                 .add(cert)
                 .map_err(|e| Error::Tls(format!("add client CA: {e}")))?;
         }
-        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
             .build()
             .map_err(|e| Error::Tls(format!("client verifier: {e}")))?;
         builder
